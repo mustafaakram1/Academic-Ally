@@ -1,0 +1,180 @@
+# Academic Ally — Local FastAPI Backend
+
+Local dev mirror of the PYQ Analyzer agent crew that ships as a Firebase Cloud Function in [`functions_py/`](../functions_py/). Same agent prompts, same response shape — but runs on `localhost:8000` so iteration doesn't need a deploy.
+
+## Setup
+
+1. Install [uv](https://docs.astral.sh/uv/).
+2. Copy `.env.example` to `.env` and fill in keys:
+   - `GEMINI_API_KEY` — from Google AI Studio
+   - `TAVILY_API_KEY` — from tavily.com (free tier: 1000 searches/month)
+   - `BACKEND_ADMIN_KEY` — any long random string
+   - `GOOGLE_APPLICATION_CREDENTIALS` — absolute path to a Firebase service-account JSON (download from Firebase console → Project Settings → Service Accounts)
+3. `./run.sh`
+
+`uv sync` materializes `.venv/` on first run; subsequent starts are instant.
+
+## Endpoints
+
+### `GET /health`
+
+Sanity-check config without auth. Reports which env vars are populated and the active LLM model.
+
+```bash
+curl http://localhost:8000/health
+```
+
+### `POST /pyq_analyze`
+
+Run the 5-agent PYQ Analyzer crew. Same request/response shape as the deployed Firebase Function.
+
+**Auth — two schemes accepted:**
+
+| Scheme | Header | When |
+|---|---|---|
+| Firebase ID token | `Authorization: Bearer <id_token>` | Flutter app, real users |
+| Admin bypass | `Authorization: Admin <BACKEND_ADMIN_KEY>:<uid>` | curl/Postman dev |
+
+**Request body** (matches what the Flutter client already sends):
+
+```json
+{
+  "run_id": "smoke-1",
+  "university": "JNTUH",
+  "course": "BTECH",
+  "branch": "CSE",
+  "sem": "3",
+  "subject": "Database Management Systems",
+  "pyq_resource_ids": [],
+  "force_refresh": true
+}
+```
+
+**Smoke test with admin bypass:**
+
+```bash
+source .env  # or `export $(grep -v '^#' .env | xargs)`
+curl -X POST http://localhost:8000/pyq_analyze \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Admin $BACKEND_ADMIN_KEY:test-uid" \
+  -d '{
+    "run_id": "smoke-1",
+    "university": "JNTUH",
+    "course": "BTECH",
+    "branch": "CSE",
+    "sem": "3",
+    "subject": "Database Management Systems",
+    "pyq_resource_ids": [],
+    "force_refresh": true
+  }'
+```
+
+Expect 60–120s, then JSON with `subject`, `topicWeights`, `predictedQuestions`, `sourceResourceIds`. Backend console logs each agent transition.
+
+## Layout
+
+```
+app/
+├── main.py                       # FastAPI app, CORS, route mount, /health
+├── settings.py                   # pydantic-settings (env)
+├── deps.py                       # get_uid auth dependency
+├── errors.py                     # typed exception hierarchy
+├── shared/
+│   ├── llm.py                    # CrewAI LLM (Gemini via litellm)
+│   ├── tavily_tool.py            # CrewAI Tavily search tool
+│   ├── crew_factory.py           # build_hierarchical_crew helper
+│   ├── progress.py               # in-memory run tracker
+│   └── cache.py                  # in-memory TTL cache
+└── features/pyq_analyzer/
+    ├── schema.py                 # Pydantic request/output
+    ├── agents.py                 # 5 specialist agents
+    ├── tasks.py                  # 5 chained tasks
+    ├── crew.py                   # async run_pyq_analysis (akickoff)
+    └── routes.py                 # POST /pyq_analyze
+```
+
+## Differences from `functions_py/`
+
+- Python-only (no firebase_functions decorator) — this is a regular HTTP service
+- `await crew.akickoff(...)` instead of sync `crew.kickoff(...)` for non-blocking event loop
+- Progress + cache write to **Firestore when `GOOGLE_APPLICATION_CREDENTIALS` is set**, otherwise fall back to an in-memory dict (curl smoke tests still work without Firebase creds)
+- Auth supports an `Admin` scheme for keyless dev requests
+- No scheduled cleanup function (`AnalysisRuns/{runId}` docs accumulate; the prod scheduler in `functions_py/features/maintenance` cleans them up)
+
+`functions_py/` remains the deploy target. This service is purely for local iteration.
+
+### Firestore behavior
+
+When firebase-admin is initialized (i.e., `GOOGLE_APPLICATION_CREDENTIALS` points at a valid service-account JSON), the backend writes to two collections in your real Firebase project:
+
+- `AnalysisRuns/{runId}` — live progress tracker the Flutter app subscribes to for the agent-checkmark UI
+- `PyqAnalysis/{uni}/{course}/{branch}/{sem}/{subject}` — 24h cached result the Flutter app reads to render the analysis
+
+This is required for the Flutter UI to update when running against the local backend. The trade-off is that dev runs land in your prod Firestore. Acceptable for the close-circle demo phase; swap to the Firebase emulator if you want isolation later.
+
+If firebase-admin isn't initialized, both modules silently fall back to a process-local dict — curl tests get sane responses but the Flutter UI won't update.
+
+## Deploying to Railway
+
+The backend is set up for one-click Railway deployment.
+
+### Files involved
+
+- [`Procfile`](Procfile) and [`railway.toml`](railway.toml) — start command + health check
+- [`nixpacks.toml`](nixpacks.toml) — pins Python 3.12 + installs via `uv sync --frozen --no-dev`
+- [`app/firebase_init.py`](app/firebase_init.py) — accepts service-account credentials as an env var (no file needed)
+
+### One-time setup
+
+1. **Push `agentic-rag-platform` (or whichever branch) to GitHub.** Railway watches the branch.
+2. **In Railway, create a new project from the repo, root dir `backend/`.**
+3. **Set these environment variables on the Railway service:**
+
+   | Name | Value |
+   |---|---|
+   | `GEMINI_API_KEY` | Google AI Studio key |
+   | `TAVILY_API_KEY` | Tavily search key |
+   | `BACKEND_ADMIN_KEY` | Long random string for the admin auth bypass |
+   | `BACKEND_STORAGE_BUCKET` | `academic-ally-app.appspot.com` |
+   | `FIREBASE_SERVICE_ACCOUNT_JSON` | Full content of `service-account.json` (see below) |
+   | `LLM_MODEL` (optional) | Defaults to `gemini/gemini-2.5-flash-lite` |
+   | `LOG_LEVEL` (optional) | Defaults to `INFO` |
+
+4. **Deploy.** Railway will run `uv sync --frozen --no-dev` then `uv run uvicorn …`.
+5. **Point Flutter at the Railway URL** by passing `--dart-define AI_BACKEND_BASE_URL=https://<your-service>.up.railway.app` at build time, or by editing the constant in `lib/core/constants/app_constants.dart`.
+
+### Setting `FIREBASE_SERVICE_ACCOUNT_JSON`
+
+Two equivalent formats — either works:
+
+**Raw JSON (paste the full contents):**
+
+```
+{"type":"service_account","project_id":"academic-ally-app","private_key_id":"...","private_key":"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n","client_email":"firebase-adminsdk-...@academic-ally-app.iam.gserviceaccount.com","client_id":"...","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token","auth_provider_x509_cert_url":"https://www.googleapis.com/oauth2/v1/certs","client_x509_cert_url":"...","universe_domain":"googleapis.com"}
+```
+
+Railway accepts multi-line values, but the JSON form above also works on a single line.
+
+**Base64 (safer if Railway's UI mangles special chars):**
+
+```bash
+base64 -i service-account.json | pbcopy   # macOS
+# or
+base64 -w0 service-account.json            # Linux
+```
+
+Paste the resulting string. The backend auto-detects raw vs base64 in [`firebase_init.py`](app/firebase_init.py).
+
+### Verifying the deploy
+
+Hit the public URL:
+
+```bash
+curl https://<your-service>.up.railway.app/health
+```
+
+Expect `firebase_credential_source: "service_account_env"` and `firebase_initialized: true`. If either is missing, check the env var is set and not empty in Railway's dashboard.
+
+### Cost watch
+
+Railway sleeps idle services on the free tier, so first request after idle can spike to 30 seconds while the container wakes. That's separate from the cold-start of CrewAI imports (~5–10 seconds). Together, the very first uncached PYQ run after a long idle gap can take ~150 seconds.
